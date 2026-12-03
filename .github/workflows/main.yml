@@ -17,28 +17,26 @@ jobs:
     name: Build AfroNaija Ludo APK
     runs-on: ubuntu-latest
     timeout-minutes: 45
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Extract AfroNaija Ludo V2 project
+      - name: Extract corrected game project
         shell: bash
         run: |
-          ZIP_FILE="AfroNaija-Ludo-Android-V2-Branding.zip"
-          test -f "$ZIP_FILE" || { echo "Missing $ZIP_FILE"; ls -la; exit 1; }
+          ZIP_FILE="AfroNaija-Ludo-Android-V3-NoBluetooth.zip"
+          test -f "$ZIP_FILE" || { echo "Missing $ZIP_FILE in repository root"; ls -la; exit 1; }
           mkdir -p extracted-project
           unzip -oq "$ZIP_FILE" -d extracted-project
-          PROJECT_DIR="extracted-project/naija-ludo-app"
-          test -f "$PROJECT_DIR/package.json" || { echo "package.json missing"; find extracted-project -maxdepth 4 -type f | head -100; exit 1; }
-          test -f "$PROJECT_DIR/capacitor.config.json" || { echo "capacitor.config.json missing"; exit 1; }
+          PROJECT_DIR="$(find extracted-project -type f -name package.json -printf '%h\n' | head -n 1)"
+          test -n "$PROJECT_DIR" || { echo "package.json not found after extraction"; exit 1; }
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Game project: $PROJECT_DIR"
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: extracted-project/naija-ludo-app/package.json
 
       - name: Set up Java 21
         uses: actions/setup-java@v4
@@ -47,55 +45,49 @@ jobs:
           java-version: '21'
 
       - name: Install dependencies
-        working-directory: extracted-project/naija-ludo-app
+        working-directory: ${{ env.PROJECT_DIR }}
         run: npm install --no-audit --no-fund --legacy-peer-deps
 
       - name: Build web game
-        working-directory: extracted-project/naija-ludo-app
-        env:
-          VITE_SERVER_URL: ${{ vars.VITE_SERVER_URL }}
+        working-directory: ${{ env.PROJECT_DIR }}
         run: npm run build
 
       - name: Add Android platform
-        working-directory: extracted-project/naija-ludo-app
+        working-directory: ${{ env.PROJECT_DIR }}
         run: npx cap add android
 
-      - name: Apply AfroNaija launcher icon and app label
-        working-directory: extracted-project/naija-ludo-app
-        shell: bash
-        run: |
-          python3 -m pip install --quiet pillow
-          python3 - <<'PY'
-          from PIL import Image, ImageOps
-          from pathlib import Path
-          root = Path('android/app/src/main/res')
-          source = Image.open('public/afronaija-ludo-logo.png').convert('RGBA')
-          sizes = {'mipmap-mdpi':48,'mipmap-hdpi':72,'mipmap-xhdpi':96,'mipmap-xxhdpi':144,'mipmap-xxxhdpi':192}
-          for folder, size in sizes.items():
-              target = root / folder
-              target.mkdir(parents=True, exist_ok=True)
-              icon = ImageOps.contain(source, (size,size), Image.Resampling.LANCZOS)
-              canvas = Image.new('RGBA',(size,size),(24,17,13,255))
-              canvas.alpha_composite(icon,((size-icon.width)//2,(size-icon.height)//2))
-              canvas.save(target/'ic_launcher.png')
-              canvas.save(target/'ic_launcher_round.png')
-          values = root/'values'
-          values.mkdir(parents=True, exist_ok=True)
-          (values/'strings.xml').write_text('<?xml version="1.0" encoding="utf-8"?>\n<resources><string name="app_name">AfroNaija Ludo</string><string name="title_activity_main">AfroNaija Ludo</string><string name="package_name">com.djafronaija.naijaludo</string><string name="custom_url_scheme">com.djafronaija.naijaludo</string></resources>\n')
-          PY
-
-      - name: Sync Android project
-        working-directory: extracted-project/naija-ludo-app
+      - name: Sync Capacitor project
+        working-directory: ${{ env.PROJECT_DIR }}
         run: npx cap sync android
 
-      - name: Build installable APK
-        working-directory: extracted-project/naija-ludo-app/android
-        run: chmod +x gradlew && ./gradlew --no-daemon assembleDebug
+      - name: Apply AfroNaija native app name and launcher icon
+        shell: bash
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          ANDROID="android/app/src/main"
+          STRINGS="$ANDROID/res/values/strings.xml"
+          if grep -q 'name="app_name"' "$STRINGS"; then
+            sed -i 's#<string name="app_name">.*</string>#<string name="app_name">AfroNaija Ludo</string>#' "$STRINGS"
+          else
+            sed -i 's#</resources>#  <string name="app_name">AfroNaija Ludo</string>\n</resources>#' "$STRINGS"
+          fi
+          for density in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
+            mkdir -p "$ANDROID/res/mipmap-$density"
+            cp "resources/android/mipmap-$density/ic_launcher.png" "$ANDROID/res/mipmap-$density/ic_launcher.png"
+            cp "resources/android/mipmap-$density/ic_launcher_round.png" "$ANDROID/res/mipmap-$density/ic_launcher_round.png"
+          done
+          # Force bitmap launcher icons so Android does not keep the template adaptive icon.
+          rm -f "$ANDROID/res/mipmap-anydpi-v26/ic_launcher.xml" "$ANDROID/res/mipmap-anydpi-v26/ic_launcher_round.xml"
+          grep -R "AfroNaija Ludo" "$STRINGS"
 
-      - name: Upload APK artifact
+      - name: Build installable debug APK
+        working-directory: ${{ env.PROJECT_DIR }}/android
+        run: chmod +x gradlew && ./gradlew --no-daemon --stacktrace assembleDebug
+
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: afronaija-ludo-debug-apk
-          path: extracted-project/naija-ludo-app/android/app/build/outputs/apk/debug/app-debug.apk
+          name: AfroNaija-Ludo-Android-APK
+          path: ${{ env.PROJECT_DIR }}/android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
