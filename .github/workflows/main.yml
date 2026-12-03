@@ -14,33 +14,25 @@ concurrency:
 
 jobs:
   build-apk:
-    name: Build offline Android APK (Android 10+)
+    name: Build AfroNaija Ludo offline APK (Android 10+)
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Find and extract AfroNaija Ludo V4 source ZIP
+      - name: Extract AfroNaija Ludo V5 source
         shell: bash
         run: |
-          ZIP_FILE="AfroNaija-Ludo-Android-V4-Offline.zip"
-          if [ ! -f "$ZIP_FILE" ]; then
-            echo "ERROR: $ZIP_FILE must be in the repository root."
-            ls -lah
-            exit 1
-          fi
+          ZIP_FILE="AfroNaija-Ludo-Android-V5-Offline-Fixed.zip"
+          test -f "$ZIP_FILE" || { echo "Missing $ZIP_FILE in repository root"; ls -lah; exit 1; }
           mkdir -p extracted
           unzip -oq "$ZIP_FILE" -d extracted
           PROJECT_DIR="$(find extracted -type f -name package.json -printf '%h\n' | head -n 1)"
-          if [ -z "$PROJECT_DIR" ]; then
-            echo "ERROR: package.json was not found inside the ZIP."
-            find extracted -maxdepth 4 -type f | head -100
-            exit 1
-          fi
+          test -n "$PROJECT_DIR" || { echo "package.json not found in ZIP"; exit 1; }
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Using project folder: $PROJECT_DIR"
+          echo "Using $PROJECT_DIR"
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
@@ -53,7 +45,7 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Install dependencies
+      - name: Install web dependencies
         working-directory: ${{ env.PROJECT_DIR }}
         run: npm install --no-audit --no-fund --legacy-peer-deps
 
@@ -61,11 +53,54 @@ jobs:
         working-directory: ${{ env.PROJECT_DIR }}
         run: npm run build
 
-      - name: Create Android project
+      - name: Generate Android project
         working-directory: ${{ env.PROJECT_DIR }}
         run: npx cap add android
 
-      - name: Set Android 10-compatible SDK and app version
+      - name: Ensure Google and Maven Central repositories
+        working-directory: ${{ env.PROJECT_DIR }}/android
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          # Plugin and buildscript dependency resolution must include both Google Maven and Maven Central.
+          settings = Path('settings.gradle')
+          if not settings.exists():
+              settings = Path('settings.gradle.kts')
+          if not settings.exists():
+              raise SystemExit('Gradle settings file was not generated')
+          text = settings.read_text()
+          # Add Maven Central next to every Google repository declaration, without duplicating it.
+          text = re.sub(r'(?m)^(\s*)google\(\)\s*$', lambda m: m.group(0) + ('\n' + m.group(1) + 'mavenCentral()' if 'mavenCentral()' not in text else ''), text)
+          # Explicitly ensure pluginManagement has the standard repositories.
+          if 'pluginManagement' not in text:
+              text = "pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }\n" + text
+          elif 'pluginManagement' in text and 'gradlePluginPortal()' not in text:
+              text = re.sub(r'(pluginManagement\s*\{\s*repositories\s*\{)', r'\1\n        google()\n        mavenCentral()\n        gradlePluginPortal()', text, count=1)
+          if 'dependencyResolutionManagement' not in text:
+              text = text.replace('rootProject.name', 'dependencyResolutionManagement { repositories { google(); mavenCentral() } }\n\nrootProject.name', 1)
+          settings.write_text(text)
+
+          # Also ensure buildscript and project repositories in the root build file.
+          root = Path('build.gradle')
+          if not root.exists():
+              root = Path('build.gradle.kts')
+          if root.exists():
+              t = root.read_text()
+              if 'mavenCentral()' not in t:
+                  t = t.replace('google()', 'google(); mavenCentral()')
+              if 'buildscript' not in t:
+                  t = 'buildscript { repositories { google(); mavenCentral() } }\n' + t
+              root.write_text(t)
+
+          print('Configured Google Maven, Maven Central and Gradle Plugin Portal repositories.')
+          print('--- settings.gradle ---')
+          print(settings.read_text())
+          PY
+
+      - name: Set Android 10 minimum and build number
         working-directory: ${{ env.PROJECT_DIR }}
         env:
           BUILD_NUMBER: ${{ github.run_number }}
@@ -77,22 +112,23 @@ jobs:
           variables = Path('android/variables.gradle')
           if variables.exists():
               text = variables.read_text()
-              text, count = re.subn(r'minSdkVersion\s*=\s*\d+', 'minSdkVersion = 23', text, count=1)
-              if count == 0:
-                  text = text.replace('minSdkVersion 23', 'minSdkVersion 23')
+              text, n = re.subn(r'minSdkVersion\s*=\s*\d+', 'minSdkVersion = 23', text, count=1)
+              if n == 0:
+                  text, n = re.subn(r'minSdkVersion\s+\d+', 'minSdkVersion 23', text, count=1)
               variables.write_text(text)
           else:
-              raise SystemExit('android/variables.gradle was not generated')
+              raise SystemExit('android/variables.gradle missing')
           gradle = Path('android/app/build.gradle')
           text = gradle.read_text()
-          text, count = re.subn(r'(versionCode\s*=\s*)\d+', r'\g<1>' + os.environ['BUILD_NUMBER'], text, count=1)
-          if count == 0:
-              text, count = re.subn(r'(versionCode\s+)\d+', r'\g<1>' + os.environ['BUILD_NUMBER'], text, count=1)
+          build_no = os.environ['BUILD_NUMBER']
+          text, n = re.subn(r'(versionCode\s*=\s*)\d+', lambda m: m.group(1)+build_no, text, count=1)
+          if n == 0:
+              text, n = re.subn(r'(versionCode\s+)\d+', lambda m: m.group(1)+build_no, text, count=1)
           gradle.write_text(text)
-          print('Configured minSdkVersion 23 and versionCode', os.environ['BUILD_NUMBER'])
+          print('minSdkVersion set to 23; versionCode set to', build_no)
           PY
 
-      - name: Install the supplied AfroNaija launcher icons
+      - name: Install AfroNaija launcher icons
         working-directory: ${{ env.PROJECT_DIR }}
         shell: bash
         run: |
@@ -110,7 +146,7 @@ jobs:
         working-directory: ${{ env.PROJECT_DIR }}/android
         run: chmod +x gradlew && ./gradlew --no-daemon --stacktrace assembleDebug
 
-      - name: Upload installable APK
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: afronaija-ludo-android-apk
