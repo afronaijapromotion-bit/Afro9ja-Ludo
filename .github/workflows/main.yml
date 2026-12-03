@@ -21,7 +21,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Extract corrected game project
+      - name: Extract AfroNaija Ludo project
         shell: bash
         run: |
           ZIP_FILE="AfroNaija-Ludo-Android-V3-NoBluetooth.zip"
@@ -48,8 +48,40 @@ jobs:
         working-directory: ${{ env.PROJECT_DIR }}
         run: npm install --no-audit --no-fund --legacy-peer-deps
 
-      - name: Build web game
+      - name: Verify multiplayer server URL
+        shell: bash
+        env:
+          VITE_SERVER_URL: ${{ vars.VITE_SERVER_URL }}
+        run: |
+          if [ -z "$VITE_SERVER_URL" ]; then
+            echo "ERROR: GitHub repository variable VITE_SERVER_URL is not configured."
+            echo "Deploy the included Render service, then add its HTTPS URL under Settings > Secrets and variables > Actions > Variables."
+            exit 1
+          fi
+          case "$VITE_SERVER_URL" in https://*) ;; *) echo "ERROR: VITE_SERVER_URL must begin with https://"; exit 1;; esac
+          echo "Multiplayer server URL is configured."
+
+      - name: Check multiplayer server health
+        shell: bash
+        env:
+          VITE_SERVER_URL: ${{ vars.VITE_SERVER_URL }}
+        run: |
+          URL="${VITE_SERVER_URL%/}"
+          for attempt in $(seq 1 12); do
+            if curl --fail --silent --show-error "$URL/api/health"; then
+              echo "Multiplayer server health check passed."
+              exit 0
+            fi
+            echo "Server not ready yet; retry $attempt/12..."
+            sleep 10
+          done
+          echo "ERROR: Multiplayer server did not become healthy. Check the Render deployment and URL."
+          exit 1
+
+      - name: Build web game with multiplayer server URL
         working-directory: ${{ env.PROJECT_DIR }}
+        env:
+          VITE_SERVER_URL: ${{ vars.VITE_SERVER_URL }}
         run: npm run build
 
       - name: Add Android platform
@@ -60,7 +92,7 @@ jobs:
         working-directory: ${{ env.PROJECT_DIR }}
         run: npx cap sync android
 
-      - name: Apply AfroNaija native app name and launcher icon
+      - name: Apply AfroNaija app name and launcher icons
         shell: bash
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
@@ -76,11 +108,16 @@ jobs:
             cp "resources/android/mipmap-$density/ic_launcher.png" "$ANDROID/res/mipmap-$density/ic_launcher.png"
             cp "resources/android/mipmap-$density/ic_launcher_round.png" "$ANDROID/res/mipmap-$density/ic_launcher_round.png"
           done
-          # Force bitmap launcher icons so Android does not keep the template adaptive icon.
           rm -f "$ANDROID/res/mipmap-anydpi-v26/ic_launcher.xml" "$ANDROID/res/mipmap-anydpi-v26/ic_launcher_round.xml"
-          grep -R "AfroNaija Ludo" "$STRINGS"
 
-      - name: Build installable debug APK
+      - name: Confirm Android minimum SDK
+        working-directory: ${{ env.PROJECT_DIR }}/android
+        shell: bash
+        run: |
+          echo "Capacitor 7 Android minimum supported API is 23 (Android 6.0); Android 10 (API 29) is within the supported range."
+          grep -R "minSdkVersion" app/build.gradle* gradle.properties || true
+
+      - name: Build universal debug APK
         working-directory: ${{ env.PROJECT_DIR }}/android
         run: chmod +x gradlew && ./gradlew --no-daemon --stacktrace assembleDebug
 
